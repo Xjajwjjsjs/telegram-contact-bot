@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Configure a personal Telegram inbox, then run it locally or under systemd."""
+import argparse
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import warnings
+
+from telegram_api import Telegram, TelegramError
+import service
+
+UNIT = "telegram-contact-bot.service"
+SYSTEM_DIR = Path("/etc/telegram-contact-bot")
+INSTALL_DIR = Path("/opt/telegram-contact-bot")
+MENU = {"start": "打开双向联系", "status": "查看联系进度", "privacy": "隐私说明", "help": "使用帮助"}
+ADMIN = {"inbox": "打开私人收件箱", "emoji": "设置会员表情", "help": "回复与管理说明"}
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(["systemctl", *args, UNIT], check=check,
+                          stdout=subprocess.DEVNULL).returncode
+
+
+def install_unit():
+    source = Path(__file__).resolve().parent
+    if source != INSTALL_DIR:
+        raise ValueError("请先按照部署文档把程序安装到 /opt/telegram-contact-bot。")
+    target = Path("/etc/systemd/system") / UNIT
+    content = (source / UNIT).read_bytes()
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or target.read_bytes() != content:
+            raise ValueError("已有另一份同名服务，未覆盖。")
+    else:
+        with target.open("xb") as writer:
+            writer.write(content)
+            os.fchmod(writer.fileno(), 0o644)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+
+
+def paired_user(updates, nonce):
+    matches = set()
+    for update in updates:
+        msg = update.get("message") or {}
+        chat, actor = msg.get("chat", {}), msg.get("from", {})
+        uid = actor.get("id")
+        if (chat.get("type") == "private" and chat.get("id") == uid
+                and type(uid) is int and 0 < uid < 2**52 and not actor.get("is_bot")
+                and not msg.get("forward_origin") and msg.get("text") == "/start " + nonce):
+            matches.add(uid)
+    if len(matches) != 1:
+        raise ValueError("没有找到唯一的配对消息。请重新运行，或使用本人的 Telegram 数字 ID。")
+    return matches.pop()
+
+
+def admin(api, username, has_webhook):
+    if not has_webhook:
+        print("新机器人可直接回车配对。请先停止其他轮询程序。")
+    first = getpass.getpass("管理员 Telegram 数字 ID（隐藏输入）：").strip()
+    if first:
+        if re.fullmatch(r"[1-9]\d{0,15}", first) and int(first) < 2**52:
+            if first == getpass.getpass("再次输入核对：").strip():
+                return int(first)
+        raise ValueError("数字 ID 格式错误或两次输入不一致。")
+    if has_webhook:
+        raise ValueError("已有 Webhook，无法读取配对消息。请使用管理员的数字 ID。")
+    nonce = secrets.token_urlsafe(24)
+    deadline = time.monotonic() + 180
+    print("请在 3 分钟内用自己的 Telegram 打开下方一次性链接并点击「开始」。请勿分享此链接。")
+    print(f"https://t.me/{username}?start={nonce}")
+    input("完成后回到终端，按回车核对：")
+    # No offset: setup must not discard pending visitor messages.
+    updates = api.call("getUpdates", timeout=0, limit=100)
+    if time.monotonic() >= deadline:
+        raise ValueError("配对链接已过期，请重新运行。")
+    return paired_user(updates, nonce)
+
+
+def save(config_path, config):
+    with tempfile.NamedTemporaryFile("w", dir=config_path.parent, delete=False) as tmp:
+        path = Path(tmp.name)
+        try:
+            json.dump(config, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(path, config_path)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def menu(api, owner):
+    for scope, commands in (({"type": "all_private_chats"}, MENU),
+                            ({"type": "chat", "chat_id": owner}, ADMIN)):
+        api.call("setMyCommands", scope=scope, commands=[
+            {"command": key, "description": text} for key, text in commands.items()])
+
+
+def activate(config_path, system=False):
+    existing = json.loads(config_path.read_text()) if config_path.exists() else None
+    token = getpass.getpass("输入 BotFather 提供的 Bot Token（隐藏输入" +
+                            ("，回车沿用原值" if existing else "") + "）：").strip()
+    token = token or (existing or {}).get("token", "")
+    api = Telegram(token)
+    bot, hook = api.identify()
+    username = bot["username"]
+    if existing and bot["id"] != existing["bot_id"]:
+        raise ValueError("此数据目录已绑定其他机器人。请使用独立目录。")
+    print(f"当前机器人 @{username}。待收更新 {hook['pending_update_count']} 条。")
+    owner = existing["owner"] if existing else admin(api, username, bool(hook["url"]))
+    if type(owner) is not int or not 0 < owner < 2**52 or owner == bot["id"]:
+        raise ValueError("收件人必须是个人账号。")
+    try:
+        chat = api.call("getChat", chat_id=owner)
+    except TelegramError as exc:
+        if exc.code not in (400, 403):
+            raise
+        input(f"请用管理员账号向 @{username} 发送 /start，再按回车。")
+        chat = api.call("getChat", chat_id=owner)
+    if chat.get("type") != "private" or chat.get("id") != owner:
+        raise ValueError("未识别到管理员的私人会话。")
+    if hook["url"]:
+        print("发现旧 Webhook。确认后将解除 Webhook，保留待收更新。")
+    print("将更新私聊命令并启动轮询。请确认机器人正确，且无其他实例正在收件。")
+    if input("输入 start 启动，直接回车取消：").strip() != "start":
+        return False
+    if system:
+        install_unit()
+        if systemctl("is-active", "--quiet", check=False) == 0:
+            systemctl("stop")
+    save(config_path, {"bot_id": bot["id"], "owner": owner, "token": token})
+    if hook["url"]:
+        api.call("deleteWebhook", drop_pending_updates=False)
+        if api.call("getWebhookInfo")["url"]:
+            raise ValueError("Webhook 仍生效，未启动轮询。")
+    if system:
+        if systemctl("is-failed", "--quiet", check=False) == 0:
+            systemctl("reset-failed")
+        systemctl("start")
+        systemctl("is-active", "--quiet")
+        systemctl("enable", "--quiet")
+    try:
+        menu(api, owner)
+    except TelegramError as exc:
+        print(f"命令菜单更新未完成（{exc.code}），可直接使用 /start 和 /inbox。")
+    print(f"@{username} 配置完成。管理员可在私聊中发送 /inbox。")
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Telegram 双向联系机器人")
+    parser.add_argument("--system", action="store_true", help="配置系统级 systemd 服务")
+    parser.add_argument("--configure", action="store_true", help="更新本机 Token 或重新登记菜单")
+    parser.add_argument("--data-dir", type=Path, help="指定独立的本地数据目录")
+    args = parser.parse_args()
+    if args.system and (args.data_dir or os.geteuid() or Path(__file__).resolve().parent != INSTALL_DIR):
+        parser.error("系统模式须以 root 在安装目录运行，不可指定 --data-dir。")
+    os.umask(0o077)
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    folder = SYSTEM_DIR if args.system else (
+        args.data_dir or Path.home() / ".local/share/telegram-contact-bot").expanduser()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or folder.stat().st_uid != os.geteuid() or folder.stat().st_mode & 0o077:
+        raise ValueError("请使用仅当前用户可访问的独立数据目录（权限 0700）。")
+    config = folder / "config.json"
+    if config.is_symlink() or (config.exists() and
+            (config.stat().st_uid != os.geteuid() or config.stat().st_mode & 0o077)):
+        raise ValueError("请检查配置文件属主和权限（0600）。")
+    with (folder / "activate.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.system or args.configure or not config.exists():
+            if not sys.stdin.isatty():
+                raise ValueError("初次配置和更新必须在交互式终端进行。")
+            if not activate(config, args.system):
+                return 0
+        if not args.system:
+            return service.main(folder)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except TelegramError as exc:
+        sys.exit(f"Telegram 请求失败（{exc.code}）。请检查密钥、管理员私聊和网络。")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("操作已中止。")
+    except BlockingIOError:
+        sys.exit("该目录已有运行中的实例，请先停止它。")
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, getpass.GetPassWarning) as exc:
+        sys.exit(str(exc) if type(exc) is ValueError else "启动未完成，请检查配置与服务状态。")

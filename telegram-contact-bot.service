@@ -1,0 +1,47 @@
+[Unit]
+Description=Telegram private contact inbox
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/telegram-contact-bot/config.json
+StartLimitIntervalSec=300
+StartLimitBurst=8
+
+[Service]
+Type=notify
+NotifyAccess=main
+WorkingDirectory=/opt/telegram-contact-bot
+ExecStart=/usr/bin/python3 -EBs /opt/telegram-contact-bot/service.py
+DynamicUser=yes
+StateDirectory=telegram-contact-bot
+StateDirectoryMode=0700
+LoadCredential=config:/etc/telegram-contact-bot/config.json
+Restart=on-failure
+RestartSec=10s
+RestartPreventExitStatus=78
+TimeoutStartSec=100
+TimeoutStopSec=75
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+LimitCORE=0
+MemoryMax=160M
+TasksMax=10
+
+[Install]
+WantedBy=multi-user.target

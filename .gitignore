@@ -1,0 +1,43 @@
+# Runtime secrets and local settings
+.env
+*.env
+*.env.*
+.env.*
+.creds/
+config.json
+config.*.json
+secrets/
+credentials/
+*.pem
+*.key
+*.token
+*.session*
+*.p12
+
+# Conversations and runtime artifacts
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.lock
+*.pid
+state/
+data/
+backups/
+*.bak
+*.zip
+*.bundle
+
+# Python and editor artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+.DS_Store
+.idea/
+.vscode/

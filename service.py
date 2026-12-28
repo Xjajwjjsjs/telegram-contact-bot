@@ -33,7 +33,7 @@ def ready():
 def poll(api, app):
     offset, delay, first = None, 1, True
     while not stopping:
-        args = {"allowed_updates": ["message", "callback_query"],
+        args = {"allowed_updates": ["message", "callback_query", "edited_message"],
                 "timeout": 0 if first else 25, "limit": 30}
         if offset is not None:
             args["offset"] = offset
@@ -53,6 +53,8 @@ def poll(api, app):
         # After an empty response the preceding offset has been acknowledged.
         # Let Telegram select a fresh sequence after a long period of inactivity.
         if not updates:
+            # Also discard ephemeral fragments during quiet periods.
+            app.guard.data.clean(int(time.time()))
             offset = None
         delay = 1
         for update in updates:

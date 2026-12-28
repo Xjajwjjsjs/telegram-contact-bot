@@ -33,7 +33,9 @@ python3 activate
 ```sh
 /usr/bin/python3 --version
 sudo install -d -m 0755 /opt/telegram-contact-bot
-sudo install -m 0644 contact.py service.py storage.py telegram_api.py telegram-contact-bot.service /opt/telegram-contact-bot/
+sudo install -m 0644 contact.py service.py storage.py telegram_api.py interface.py \
+    guard.py guard_store.py challenge.py risk.py vision.py vision_worker.py \
+    telegram-contact-bot.service VERSION /opt/telegram-contact-bot/
 sudo install -m 0755 activate /opt/telegram-contact-bot/
 sudo /usr/bin/python3 -EBs /opt/telegram-contact-bot/activate --system
 ```
@@ -58,6 +60,38 @@ sudo journalctl -u telegram-contact-bot.service -n 30 --no-pager
 sudo systemctl disable --now telegram-contact-bot.service
 ```
 
+## 本机图片识别
+
+文字和行为判断随程序运行。安装图片组件后，机器人会从 Telegram 获取适合检查的图片，在短时子进程内做 OCR、二维码和图像指纹检查。链接和二维码载荷仅作文本判断。不会访问外部识别服务，也不跟随重定向。
+
+以下示例用于 Debian 系 Linux，使用与运行服务相同的 Python 3.11 或更新版本。使用虚拟环境的 pip 把固定版本的软件包安装到项目下的独立目录。已有 `.vision` 时请用新目录构建并测试，再随程序一起替换。
+
+```sh
+sudo apt-get install python3-venv tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng libseccomp2
+/usr/bin/python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: --target .vision/packages -r requirements-vision.txt
+tesseract --list-langs
+/usr/bin/python3 -B -m unittest -v test_vision
+```
+
+核对语言列表有 `chi_sim` 和 `eng`。本地运行时让 `.vision` 与 `vision_worker.py` 位于同一目录。系统模式首次安装时，在启动服务前把独立目录一起部署，确保动态用户能读取库文件且不能写入。
+
+```sh
+sudo cp -R .vision /opt/telegram-contact-bot/
+sudo chown -R root:root /opt/telegram-contact-bot/.vision
+sudo chmod -R a+rX,go-w /opt/telegram-contact-bot/.vision
+```
+
+单次检查上限 3 MiB、600 万像素。优先检查照片的合适尺寸、JPEG/PNG/WebP 图片文档或支持的媒体缩略图。只看单帧，不检查完整视频、语音、压缩包或 PDF。小字、低对比度、遮挡或复杂二维码都可能漏检。组件缺失、超限、下载失败或超时将回退到其余信号，单凭检查失败不会封禁用户。通过 `/guard` 查看图片检查降级计数。
+
+## 升级和回退
+
+1. 先在独立目录准备新版本和可选图片组件，运行 `python3 -B -W default -m unittest -q`。核对配置路径、机器人和管理员绑定。不要让测试进程读取生产配置或接收更新。
+2. 保留当前代码、服务单元、命令菜单和完整状态。备份 SQLite 请用 SQLite 的在线备份接口，或停止服务后备份整个数据目录，包含可能存在的 WAL。限制备份权限并验证副本完整性。
+3. 停止旧实例后整体替换运行文件，保持配置和数据目录不变。按安装方式执行 `python3 activate --configure` 或 `sudo /usr/bin/python3 -EBs /opt/telegram-contact-bot/activate --system` 刷新菜单。新表和索引在启动时自动创建，无需重置数据。
+4. 检查单实例、日志、`/inbox` 和 `/guard`，再用自己的测试账号检查双向引用及附件。服务启动不处理历史记录，也不会把已有拉黑状态当成内容标签。
+5. 需要回退时先停服并另存最新状态。对于本次新增表的升级，可先恢复上一版程序与菜单并保留最新数据库，避免丢失上线后的路由与去重记录。旧版不会处理新增的验证、隔离和申诉。只有数据库受损时才在核对差异后从备份恢复。不要单独覆盖运行中的 SQLite 主文件。
+
 ## 常见问题
 
 | 现象 | 排查方式 |
@@ -67,6 +101,8 @@ sudo systemctl disable --now telegram-contact-bot.service
 | 409 | 停止其他轮询进程，检查旧 Webhook 和旧主机。每个机器人只运行一个接收端。 |
 | 返回 78 | 检查是否有重复实例、已绑定的 Webhook，或机器人和收件人是否与数据库绑定一致。 |
 | 图标没有显示 | 确认账号满足自定义表情使用条件，或用 `/emoji reset` 恢复默认。 |
+| 未看到新菜单 | 检查管理员私聊与普通私聊的命令作用域。可直接发 `/guard` 或 `/appeal`。 |
+| 验证过期 | 发送 `/status` 重新查看。已到期或已修改的暂存原件需要重新发送。 |
 | 消息未确认 | 先检查聊天记录。对方屏蔽机器人、网络超时或进程中断都可能影响投递。 |
 
 首次安装后，请用另一个账号发送无敏感信息的测试留言，确认引用回复返回正确会话，再测试附件和 `/status`。停止服务不会自动恢复之前的 Webhook 或菜单。

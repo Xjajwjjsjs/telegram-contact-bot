@@ -28,8 +28,8 @@ class Telegram:
 
     def _request(self, method, args):
         # Do not follow redirects or use proxy settings inherited from the host.
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=42 if method == "getUpdates"
-                                         else 15, context=self._context)
+        timeout = {"getUpdates": 42, "getFile": 3, "getMe": 7, "getWebhookInfo": 7}.get(method, 15)
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=timeout, context=self._context)
         try:
             conn.request("POST", f"/bot{self._token}/{method}",
                          json.dumps(args, ensure_ascii=False).encode(),
@@ -46,14 +46,44 @@ class Telegram:
             conn.close()
 
     def call(self, method, **args):
+        # Only the two read-only identity probes may be repeated on transport
+        # failures. An uncertain write may already have reached Telegram.
+        for attempt in range(3):
+            try:
+                return self._request(method, args)
+            except TelegramError as exc:
+                if exc.code == 429 and 0 < exc.retry_after <= 30:
+                    time.sleep(exc.retry_after + 0.2)
+                    return self._request(method, args)
+                if method not in ("getMe", "getWebhookInfo") or not exc.uncertain or attempt == 2:
+                    raise
+                time.sleep(2**attempt)
+
+    def download_image(self, file_id, limit):
+        """Bounded Telegram-only download. Never follow links, redirects or proxy settings."""
+        info = self._request("getFile", {"file_id": file_id})
+        name = info.get("file_path", "")
+        if (not re.fullmatch(r"[a-zA-Z0-9_/-]+[.][a-zA-Z0-9]{1,8}", name)
+                or name.startswith("/") or info.get("file_size", 0) > limit):
+            return b""
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=3, context=self._context)
+        deadline = time.monotonic() + 4
         try:
-            return self._request(method, args)
-        except TelegramError as exc:
-            # Only a definite rate-limit rejection is safe to repeat here.
-            if exc.code != 429 or not 0 < exc.retry_after <= 30:
-                raise
-            time.sleep(exc.retry_after + 0.2)
-            return self._request(method, args)
+            conn.request("GET", f"/file/bot{self._token}/{name}")
+            response = conn.getresponse()
+            if response.status != 200 or (response.length or 0) > limit:
+                return b""
+            data = bytearray()
+            while len(data) <= limit and time.monotonic() < deadline:
+                part = response.read1(min(65536, limit + 1 - len(data)))
+                if not part:
+                    return bytes(data) if not response.length else b""
+                data.extend(part)
+            return b""
+        except (OSError, http.client.HTTPException, ValueError):
+            raise TelegramError(0) from None
+        finally:
+            conn.close()
 
     def identify(self):
         bot = self.call("getMe")

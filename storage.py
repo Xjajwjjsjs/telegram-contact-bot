@@ -27,6 +27,10 @@ class Store:
                 update_id INTEGER PRIMARY KEY, stamp INTEGER, state TEXT
             );
             CREATE INDEX IF NOT EXISTS recent_events ON events(stamp);
+            CREATE TABLE IF NOT EXISTS guard_people (
+                uid INTEGER PRIMARY KEY, trusted INTEGER DEFAULT 0, verified INTEGER DEFAULT 0,
+                changed INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS icons (role TEXT PRIMARY KEY, value TEXT);
         """)
         self.db.execute("INSERT OR IGNORE INTO binding VALUES(1,?,?)", (bot_id, owner))
@@ -44,6 +48,7 @@ class Store:
             self.db.execute("DELETE FROM events WHERE stamp<?", (now - 2 * 86400,))
             self.db.execute("DELETE FROM routes WHERE stamp<?", (now - 30 * 86400,))
             self.db.execute("""DELETE FROM people WHERE state!='blocked'
+                               AND NOT EXISTS (SELECT 1 FROM guard_people g WHERE g.uid=people.uid AND g.trusted=1)
                                AND max(coalesce(last_in,0),coalesce(last_out,0))<?""",
                             (now - 90 * 86400,))
             self.last_cleanup = now

@@ -5,11 +5,11 @@ import re
 import time
 import unicodedata
 from collections import OrderedDict, deque
-from datetime import datetime, timedelta, timezone
 
+from guard import GUARD, Guard
+from interface import UI, btn, date, label
 from telegram_api import ROLES, TelegramError
 
-TZ = timezone(timedelta(hours=8))
 MEDIA = ("text", "photo", "video", "voice", "video_note", "audio", "sticker",
          "animation", "document", "live_photo")
 FILTERS = {"open": "待回复", "replied": "已回复", "done": "已完成", "blocked": "黑名单"}
@@ -22,18 +22,12 @@ HELP = ("直接在这里写消息，也可以发图片、语音、视频或文�
         "你的留言会送达管理员的私人收件箱，回复也会出现在这里。\n\n"
         "请勿发送密码、验证码、私钥或未打码的付款凭证。")
 PRIVACY = ("管理员可以看到你的 Telegram 显示名、用户名和留言。发送前请遮住敏感信息。\n\n"
-           "本机不保存聊天正文或附件。回复关联保留 30 天，会话记录在最后联系 90 天后清理。"
-           "黑名单保留至解除。Telegram 聊天记录由双方各自管理。")
+           "为防广告，文字、图片和二维码在本机检查。数据库不保存正文、附件或姓名。"
+           "短时上下文仅在内存处理。申诉说明和隔离原件可由管理员查看。\n\n"
+           "回复关联和风险记录保留 30 天，人工标记的内容指纹最多 90 天。普通会话闲置 90 天清理。"
+           "黑白名单保留至解除。Telegram 聊天记录由双方各自管理。")
 ALIAS = {"home": "标题", "write": "写信", "progress": "进度", "privacy": "隐私", "done": "完成",
          "block": "拦截", "inbox": "收件箱", "back": "返回", "quick": "快捷回复"}
-
-
-def label(number):
-    return f"#{number:04d}"
-
-
-def date(stamp):
-    return datetime.fromtimestamp(stamp, TZ).strftime("%m/%d %H:%M") if stamp else "暂无"
 
 
 def display(sender):
@@ -42,65 +36,10 @@ def display(sender):
     return " ".join("".join(c for c in raw if not unicodedata.category(c).startswith("C")).split())[:18] or "访客"
 
 
-def btn(title, data, role="", style=""):
-    return title, data, role, style
-
-
 HOME = [[btn("写消息", "write", "write", "primary"), btn("查看进度", "progress", "progress", "success")],
         [btn("隐私说明", "privacy", "privacy")]]
 BACK = [[btn("返回首页", "home", "back")]]
-ADMIN = [[btn("打开收件箱", "list:open:0", "inbox", "primary"), btn("表情设置", "icons", "quick")]]
-
-
-class UI:
-    def __init__(self, api, icons):
-        self.api, self.icons = api, icons
-        self.rich = True
-
-    def keyboard(self, rows):
-        def render(b):
-            title, data, role, style = b
-            item = {"text": title, "callback_data": data}
-            if style:
-                item["style"] = style
-            if self.rich and self.icons.get(role):
-                item["icon_custom_emoji_id"] = self.icons[role]
-            elif role:
-                item["text"] = ROLES[role][0] + " " + title
-            return item
-        return {"inline_keyboard": [[render(b) for b in row] for row in rows]}
-
-    def request(self, method, fields, rows=None, heading=""):
-        def render():
-            args = fields.copy()
-            if heading:
-                icon = ROLES[heading][0]
-                if self.rich and self.icons.get(heading):
-                    icon = f'<tg-emoji emoji-id="{self.icons[heading]}">{icon}</tg-emoji>'
-                args["text"] = icon + "  " + args["text"]
-            if rows:
-                args["reply_markup"] = self.keyboard(rows)
-            return args
-        try:
-            return self.api.call(method, **render())
-        except TelegramError as exc:
-            # Never repeat an uncertain request. Retry a rejected enhanced card
-            # only when it actually contained a custom icon.
-            rich = self.rich and (self.icons.get(heading) or any(
-                self.icons.get(b[2]) for row in rows or [] for b in row))
-            if not rich or exc.code != 400:
-                raise
-            self.rich = False
-            try:
-                return self.api.call(method, **render())
-            except TelegramError:
-                self.rich = True
-                raise
-
-    def send(self, uid, text, rows=None, heading="", **args):
-        data = self.request("sendMessage", {"chat_id": uid, "text": text, "parse_mode": "HTML",
-                            "link_preview_options": {"is_disabled": True}, **args}, rows, heading)
-        return data["message_id"]
+ADMIN = [[btn("打开收件箱", "list:open:0", "inbox", "primary"), btn("表情设置", "icons", "quick")], GUARD]
 
 
 class RateLimit:
@@ -132,6 +71,7 @@ class Contact:
         self.ui = UI(api, self.defaults | store.icons())
         self.limiter = RateLimit()
         self.albums = {}
+        self.guard = Guard(self)
 
     def optional(self, method, **args):
         try:
@@ -155,7 +95,7 @@ class Contact:
 
     def handle(self, update):
         query = update.get("callback_query")
-        msg = query.get("message") if query else update.get("message")
+        msg = query.get("message") if query else update.get("message") or update.get("edited_message")
         sender = (query or msg or {}).get("from", {})
         uid = sender.get("id")
         chat = (msg or {}).get("chat", {})
@@ -165,10 +105,13 @@ class Contact:
             return
         if query:
             self.optional("answerCallbackQuery", callback_query_id=query["id"])
+        now = int(time.time())
+        self.guard.data.clean(now)
+        if "edited_message" in update:
+            if uid != self.owner:
+                self.guard.data.edited(uid, msg["message_id"])
+            return
         if uid != self.owner:
-            person = self.store.user(uid)
-            if person and person["state"] == "blocked":
-                return
             allowed, warn = self.limiter.check(uid)
             if not allowed:
                 if warn:
@@ -178,6 +121,12 @@ class Contact:
             action = query.get("data", "")
             if uid == self.owner:
                 self.admin_action(action, msg)
+            elif action.startswith("v:"):
+                self.guard.visitor_action(uid, action, msg["message_id"])
+            elif action == "progress" and self.guard.status(uid, "/status", now):
+                return
+            elif self.guard.blocked(uid) and action != "privacy":
+                self.guard.status(uid, "/status", now)
             else:
                 self.visitor(uid, action, msg["message_id"])
             return
@@ -185,6 +134,14 @@ class Contact:
         name = text.split(maxsplit=1)[0].lower() if text.startswith("/") else ""
         if self.username and name.endswith("@" + self.username):
             name = name.split("@")[0]
+        if uid == self.owner and name == "/guard":
+            self.guard.home(now)
+            return
+        if uid != self.owner:
+            if name in ("/appeal", "/status", "/start") and self.guard.status(uid, name, now):
+                return
+            if (not name or name == "/cancel") and self.guard.explanation(uid, msg, now):
+                return
         if name in ("/start", "/help", "/status", "/inbox", "/emoji", "/privacy"):
             if uid == self.owner:
                 if name == "/inbox":
@@ -207,7 +164,7 @@ class Contact:
         if uid == self.owner:
             self.respond(msg)
         else:
-            self.receive(msg)
+            self.guard.incoming(msg, now)
 
     def visitor(self, uid, action, replace=None):
         def screen(text, rows, heading):
@@ -283,7 +240,7 @@ class Contact:
         self.optional("sendMessage", chat_id=uid, text=text)
         raise exc
 
-    def receive(self, msg):
+    def receive(self, msg, *, released=False):
         uid, mid = msg["chat"]["id"], msg["message_id"]
         p = self.store.ensure(uid)
         n = p["id"]
@@ -295,8 +252,15 @@ class Contact:
             if not result.get("message_id"):
                 raise TelegramError(0)
         except TelegramError as exc:
+            self.guard.data.finish(uid, mid, "unknown" if exc.uncertain else "failed")
+            if released:
+                raise
             self.failed(uid, exc)
         self.store.received(n, mid, result["message_id"])
+        self.guard.data.finish(uid, mid, "delivered")
+        if released:
+            self.store.notified(n)
+            return
         if time.time() - p["notified"] >= 600 or p["state"] != "open":
             self.store.notified(n)
             self.optional("sendMessage", chat_id=uid, disable_notification=True,
@@ -313,7 +277,7 @@ class Contact:
         if not ref and group in self.albums:
             ref = self.albums[group][1]
         p = self.store.resolve(ref) if ref else None
-        if not p or p["state"] == "blocked":
+        if not p or not p["target"] or p["state"] == "blocked":
             self.ui.send(self.owner, "未送出。请引用一条有效来信，或从收件箱选择访客。", ADMIN)
             return
         if group:
@@ -327,6 +291,7 @@ class Contact:
         except TelegramError as exc:
             self.failed(self.owner, exc)
         self.store.replied(p["id"], p["target"])
+        self.guard.data.recent.pop(p["uid"], None)
         self.receipt(self.owner, mid)
 
     def inbox(self, state, page, replace=None):
@@ -344,7 +309,7 @@ class Contact:
             rows.append(nav)
         tabs = [btn(title, f"list:{key}:0", "", "primary" if key == state else "")
                 for key, title in FILTERS.items()]
-        rows.extend([tabs[:2], tabs[2:]])
+        rows.extend([tabs[:2], tabs[2:], GUARD])
         info = "选择编号查看访客和回复方式。" if people else "这里暂时没有会话。"
         text = f"<b>私人收件箱  ·  {FILTERS[state]}</b>  /  {page+1}\n\n{info}"
         uncertain = self.store.uncertain()
@@ -384,13 +349,24 @@ class Contact:
                      btn("快捷回复", f"quick:{n}", "quick")],
                     [btn("标为完成", f"done:{n}", "done", "success"),
                      btn("拉黑", f"deny:{n}", "block", "danger")]]
+        if p["state"] != "blocked":
+            trusted = self.guard.data.trusted(p["uid"])
+            row = [btn("移出白名单" if trusted else "加入白名单",
+                       f"{'untrust' if trusted else 'trust'}:{n}", "privacy")]
+            event = self.guard.data.event(p["uid"], p["original"])
+            if event:
+                row.append(btn(f"检查 · {event['score']} 分", f"g:mark:{event['id']}", "progress"))
+            rows.append(row)
         rows.append([btn("收件箱", "list:open:0", "inbox")])
-        # Keep the latest message visible even after the original route expires.
-        self.card(p, body, rows, reply_parameters={"message_id": p["anchor"],
-                                                  "allow_sending_without_reply": True})
+        # A manually blocked visitor may never have had a delivered original.
+        args = {"reply_parameters": {"message_id": p["anchor"], "allow_sending_without_reply": True}} if p["anchor"] else {}
+        self.card(p, body, rows, **args)
 
     def admin_action(self, action, msg):
         mid = msg["message_id"]
+        if action.startswith("g:"):
+            self.guard.admin_action(action)
+            return
         if action == "icons":
             self.configure_icons({})
             return
@@ -400,13 +376,13 @@ class Contact:
             replace = mid if "私人收件箱  ·  " in msg.get("text", "") and not self.store.resolve(mid) else None
             self.inbox(match[1], int(match[2]), replace)
             return
-        match = re.fullmatch(r"(view|reply|done|deny|block|allow|quick|preview[0-2]|send[0-2]):([0-9]{1,14})",
+        match = re.fullmatch(r"(view|reply|done|deny|block|allow|trust|untrust|quick|preview[0-2]|send[0-2]):([0-9]{1,14})",
                              action)
         if not match:
             return
         act, n = match[1], int(match[2])
         p = self.store.person(n)
-        if not p or not p["last_in"]:
+        if not p or (not p["last_in"] and p["state"] != "blocked"):
             self.ui.send(self.owner, "该会话已过期。", ADMIN)
             return
         if act == "view":
@@ -418,7 +394,10 @@ class Contact:
             return
         original = route["target"]
         if act == "allow" and p["state"] == "blocked":
-            self.store.mark(n, "done")
+            if not self.store.consume(mid):
+                return
+            with self.guard.data.transaction():
+                self.guard.data.unblock(p["uid"], int(time.time()))
             self.ui.send(self.owner, f"{label(n)} 已解除拉黑。", ADMIN)
             return
         if p["state"] == "blocked":
@@ -434,14 +413,23 @@ class Contact:
                          [[btn("查看最新来信", f"view:{n}", "progress", "primary")]])
             return
         cancel = [btn("返回会话", f"view:{n}", "back")]
-        if act == "done":
+        if act in ("trust", "untrust"):
+            if not self.store.consume(mid):
+                return
+            self.guard.data.trust(p["uid"], act == "trust", int(time.time()))
+            title = "已加入白名单" if act == "trust" else "已移出白名单"
+            self.ui.send(self.owner, f"{label(n)} {title}。已隔离的留言仍需单独处理。", ADMIN)
+        elif act == "done":
             self.store.mark(n, "done")
             self.ui.send(self.owner, f"{label(n)} 已完成。下次来信会重新进入待回复。", ADMIN)
         elif act == "deny":
-            self.card(p, "确认拉黑这位访客？\n之后的消息将被静默拦截。",
+            self.card(p, "确认拉黑这位访客？\n之后的消息将被拦截，访客仍可自助申诉。",
                       [[btn("确认拉黑", f"block:{n}", "block", "danger")], cancel])
         elif act == "block":
-            self.store.mark(n, "blocked")
+            if not self.store.consume(mid):
+                return
+            with self.guard.data.transaction():
+                self.guard.data.block(p["uid"], int(time.time()))
             self.ui.send(self.owner, f"{label(n)} 已拉黑。可在收件箱的黑名单里恢复。", ADMIN)
         elif act == "quick":
             self.card(p, "选择一条回复进行预览。",
@@ -462,4 +450,5 @@ class Contact:
             except TelegramError as exc:
                 self.failed(self.owner, exc)
             self.store.replied(n, original)
+            self.guard.data.recent.pop(p["uid"], None)
             self.ui.send(self.owner, f"已回复 {label(n)}。", ADMIN)

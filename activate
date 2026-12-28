@@ -20,8 +20,8 @@ import service
 UNIT = "telegram-contact-bot.service"
 SYSTEM_DIR = Path("/etc/telegram-contact-bot")
 INSTALL_DIR = Path("/opt/telegram-contact-bot")
-MENU = {"start": "打开双向联系", "status": "查看联系进度", "privacy": "隐私说明", "help": "使用帮助"}
-ADMIN = {"inbox": "打开私人收件箱", "emoji": "设置会员表情", "help": "回复与管理说明"}
+MENU = {"start": "打开双向联系", "status": "查看联系进度", "privacy": "隐私说明", "appeal": "自助申诉", "help": "使用帮助"}
+ADMIN = {"inbox": "打开私人收件箱", "emoji": "设置会员表情", "guard": "防广告管理", "help": "回复与管理说明"}
 
 
 def systemctl(*args, check=True):

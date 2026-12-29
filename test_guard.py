@@ -71,6 +71,44 @@ class Rules(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertNotIn("settlement", self.rate(text).reasons)
 
+    def test_signup_bonus_needs_amount_action_and_intermediary(self):
+        for text in ("新客开户即赠 150 积分，联系活动专员",
+                     "聯絡客戶經理，註冊可獲贈 ５００ 點",
+                     "咨询业务顾问，首充返五十体验金",
+                     "注册即送 150 元，私聊渠道负责人"):
+            with self.subTest(text=text):
+                decision = self.rate(text, Context(verified=True, replied=True))
+                self.assertIn("signup_bonus", decision.reasons)
+                self.assertIn("intermediary", decision.reasons)
+                self.assertEqual(decision.action, "hold")
+        for text in ("联系售后专员", "开通后赠送 120 积分", "注册之后联系客户经理",
+                     "联系客户经理领取资料，资料编号 62", "验证码没收到，联系专员"):
+            self.assertNotIn("signup_bonus", self.rate(text).reasons)
+        self.assertEqual(self.rate(scan=Scan("联系商务专员，开户送120元")).action, "hold")
+        self.assertEqual(self.rate("注册赠99元联系专员？").action, "verify")
+
+    def test_signup_reward_support_and_reports(self):
+        for text in ("NIVA 注册送 50G，联系专员能领吗", "MIO 开户赠 30 天，联系客户经理？",
+                     "我的 NIVA 注册奖励 35 积分没到账，联系专员也没回应",
+                     "联系客户经理开户送120元，这是诈骗吗", "有人发来注册即送 200 元联系业务员，请核实",
+                     "请问 MIO 注册收不到验证码，联系哪位专员", "注册验证码发送 3 次，联系专员",
+                     "开通会员后获得一个链接，联系经理确认", "注册后返回 500，联系技术专员",
+                     "注册邮件已发送12次，联系专员",
+                     "MIO 客户经理让联系专员，注册邮件已发送 1 次",
+                     "注册赠 80 积分，联系专员后依然未收到", "注册送 50 元，已联系活动专员但未兑现", "新客注册优惠没收到，如何联系专员"):
+            with self.subTest(text=text):
+                self.assertEqual(self.rate(text).action, "allow")
+        self.assertNotIn("signup_bonus", self.rate("这是真的吗", scan=Scan("开户送230元联系专员")).reasons)
+
+    def test_split_bonus_and_unrelated_greeting(self):
+        for first, last in (("新客注册赠送 120 积分", "联系活动专员"),
+                            ("请联系客户经理", "开户即送 100 元"),
+                            ("新客注册即", "送80积分联系专员")):
+            with self.subTest(first=first):
+                self.assertEqual(self.rate(last, Context(trail=first)).action, "hold")
+        self.assertNotIn("signup_bonus", self.rate("你好", Context(trail="注册赠120元联系专员")).reasons)
+        self.assertNotIn("signup_bonus", self.rate("联系专员吗", Context(trail="请问注册能送50积分")).reasons)
+
     def test_independent_evidence(self):
         self.assertEqual(self.rate("广告").action, "allow")
         self.assertEqual(self.rate("微信支付").action, "allow")

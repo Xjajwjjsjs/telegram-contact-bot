@@ -22,6 +22,7 @@ REASONS = {
     "support": "业务或售后语境", "reply": "已有双向交流", "report": "举报或核实信息",
     "checked": "近期已验证", "restricted": "限制期内", "manual": "管理员黑名单",
     "pending": "有待处理留言", "trusted": "管理员白名单", "edited": "待审原件已修改",
+    "signup_bonus": "注册或开户的定额奖励", "intermediary": "引导联系指定人员",
     "settlement": "结算招揽与多个外部联系入口",
     "sequence": "跨账号重复拆发顺序", "destination": "重复引流入口", "channel": "频道或合作推广",
     "image_repeat": "重复海报", "routing": "待核对的外部入口",
@@ -109,6 +110,19 @@ _BILLING_QUERY = re.compile(r"还是|是否|找谁|联系谁|哪位|可信吗|�
 _SETTLEMENT = ("回款", "返佣", "结算", "通道费率", "代收", "代付", "换汇", "垫付", "下发", "返点", "出款")
 _RAILS = ("usdt", "trc20", "erc20", "虚拟币", "稳定币", "数字货币", "承兑", "资金流水", "银行卡", "现金")
 _DISTRIBUTION = ("频道", "招代理", "招商", "商户", "洽谈", "业务合作", "代理商", "商务", "供货", "加盟")
+# A numeric incentive and an instruction to contact an intermediary must
+# coincide. Registration, an amount, or a support contact alone is not a pitch.
+_BONUS_CHARS = str.maketrans("戶贈獎勵員專經顧領諮還嗎這騙實誰絡負責兌換駐",
+                             "户赠奖励员专经顾领咨还吗这骗实谁络负责兑换驻")
+_SIGNUP_BONUS = re.compile(r"(?:注册|开户|开通|入驻|激活|新客|首充|首存|首次充值).{0,7}"
+                           r"(?:赠|(?<![发传转])送|领|奖金|奖励|返(?!回)|得|获|享|补贴|红包|彩金).{0,5}"
+                           r"(?:[0-9]{2,}|[0-9一二三四五六七八九十百千万]{1,6}(?:元|块|金|积分|点|天|美元|u|g|红包|彩金|体验金))")
+_INTERMEDIARY = re.compile(r"(?:联系|联络|咨询|添加|私聊|私信|对接|详询|找).{0,5}"
+                           r"(?:专员|专属客服|业务员|经理|主管|助理|负责人|顾问|专人)")
+_BONUS_SUPPORT = re.compile(r"核实|真假|真的吗|是真的|是否|靠谱|被骗|诈骗|骗子|冒充|举报|骚扰|"
+                            r"验证码|错误|异常|收不到|找不到|领取不了|无法领取|联系不上|"
+                            r"(?:没|未)(?:有|能)?(?:收到|领到|领|送|返|拿到|到账|发放|兑现|生效)|不到账|"
+                            r"发给我|这是|请教|想问|有疑问|找谁|联系谁|谁说|[吗呢嘛]$")
 _TEMPLATE_LINK = re.compile(r"(?:[a-z0-9_./?%:@+=&-]{5,}|\d+)", re.I)
 
 
@@ -152,6 +166,7 @@ class Features:
     media: bool
     short: bool
     scan: str
+    question: bool = False
 
 
 @dataclass(frozen=True)
@@ -228,7 +243,8 @@ def extract(msg, secret, scan=EMPTY_SCAN):
     shape = scan.shape if scan.shape and 9 <= int(scan.shape, 16).bit_count() <= 55 else ""
     return Features(exact, digest(secret, "pattern:", template), digest(secret, "shape:", shape), destination,
                     len(set(handles)), body, ocr, nlinks, ncontacts, len(hidden), referral, decorated, bool(msg.get("forward_origin")),
-                    bool(scan.codes), bool(photo or item or scan.status != "none"), len(body) <= 60, scan.status)
+                    bool(scan.codes), bool(photo or item or scan.status != "none"), len(body) <= 60, scan.status,
+                    folded.rstrip().endswith("?"))
 
 
 def _topics(value):
@@ -247,6 +263,24 @@ def _topics(value):
         "giveaway": hits(value, _REWARD),
         "resale": hits(value, _ACCELERATOR) and hits(value, _PITCH) >= 4,
     }
+
+
+def _bonus_pitch(f, tail):
+    """Do not attribute a complete earlier pitch to a later greeting."""
+    current = (f.body + f.ocr).translate(_BONUS_CHARS)
+    if not current or (f.question and re.search("niva|mio", current)):
+        return False
+    if not (_SIGNUP_BONUS.search(current) and _INTERMEDIARY.search(current)):
+        if not tail or not f.short:
+            return False
+        previous = tail.translate(_BONUS_CHARS)
+        if _SIGNUP_BONUS.search(previous) and _INTERMEDIARY.search(previous):
+            return False
+        current = previous + current
+        if not (_SIGNUP_BONUS.search(current) and _INTERMEDIARY.search(current)):
+            return False
+    return not (_INTENT.search(current) or _REPORT.search(current) or _BUYER.search(current)
+                or _BONUS_SUPPORT.search(current))
 
 
 def evaluate(f, ctx=Context()):
@@ -289,6 +323,11 @@ def evaluate(f, ctx=Context()):
     pitch = bool(topics or offer >= 3 or (invite and target))
     strong = bool(len(topics) >= 2 or (topics and (offer >= 3 or target >= 2 or f.referral))
                   or (offer >= 5 and target))
+    if _bonus_pitch(f, tail):
+        add("signup_bonus", 38)
+        add("intermediary", 14 if f.question else 32)
+        invite = max(invite, 1)
+        strong = pitch = True
     # Multiple addresses alone are common in support and abuse reports. A
     # payout offer additionally needs a payment rail and a distribution pitch.
     if f.distinct_handles >= 2 and target >= 2 and invite:

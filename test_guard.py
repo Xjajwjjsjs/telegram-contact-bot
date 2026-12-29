@@ -45,6 +45,32 @@ class Rules(unittest.TestCase):
             with self.subTest(msg=msg):
                 self.assertEqual(self.rate(msg).action, "hold")
 
+    def test_payment_outreach_needs_independent_evidence(self):
+        offer = "频道业务合作，支持 USDT 结算。联系 @sample_team 或 @demo_partner"
+        for ctx in (Context(), Context(replied=True), Context(verified=True, replied=True)):
+            decision = self.rate(offer, ctx)
+            self.assertIn("settlement", decision.reasons)
+            self.assertEqual(decision.action, "hold")
+        variant = "頻道業務合作，支持 ＵＳＤＴ 結·算。聯繫 @sample_team 或 @demo_partner"
+        self.assertEqual(self.rate(variant).action, "hold")
+        for text in ("NIVA 的 USDT 结算怎么查？频道里联系 @sample_team 和 @demo_partner 吗",
+                     "MIO 频道 USDT 结算，联系 @sample_team 还是 @demo_partner？",
+                     "NIVA 頻道 USDT 結算，聯繫 @sample_team 和 @demo_partner 嗎？",
+                     "有人冒充官方频道让我联系 @sample_team 或 @demo_partner 领取 USDT 返佣，请核实",
+                     "我的 MIO 订单已付款，频道说要用 USDT 结算，请问联系 @sample_team 还是 @demo_partner"):
+            with self.subTest(text=text):
+                decision = self.rate(text)
+                self.assertNotIn("settlement", decision.reasons)
+                self.assertEqual(decision.action, "allow")
+        for change in (("@demo_partner", "@sample_team"), ("@demo_partner", "https://t.me/SAMPLE_TEAM"),
+                       ("业务合作", "留言"), ("USDT", "普通方式"),
+                       ("结算", "使用"), ("联系", "注明")):
+            text = offer.replace(*change)
+            if change[0] == "业务合作":
+                text = text.replace("频道", "这里")
+            with self.subTest(text=text):
+                self.assertNotIn("settlement", self.rate(text).reasons)
+
     def test_independent_evidence(self):
         self.assertEqual(self.rate("广告").action, "allow")
         self.assertEqual(self.rate("微信支付").action, "allow")
@@ -186,6 +212,15 @@ class GuardTests(unittest.TestCase):
         self.tap(good, mid=card)
         self.assertIn("过期", self.api.sent()[-1]["text"])
         self.assertFalse(self.copies())
+
+    def test_payout_campaign_cannot_ride_a_recent_verification(self):
+        self.message(MEDIUM)
+        self.solve()
+        self.now += 4
+        msg = self.message("商务频道开放 USDT 返佣，联系 @demo_primary 或 @demo_secondary")
+        self.assertEqual(self.data.event(A, msg)["action"], "hold")
+        self.assertEqual(self.data.event(A, msg)["delivery"], "queued")
+        self.assertEqual(len(self.copies()), 1)
 
     def test_escalation_invalidates_old_solution(self):
         self.message(MEDIUM)

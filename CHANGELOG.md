@@ -1,5 +1,10 @@
 # 更新记录
 
+## [1.0.1](https://github.com/Xjajwjjsjs/telegram-contact-bot/releases/tag/v1.0.1) · 2026-12-29
+
+- 修复包含多个外部联系入口的结算招揽可能只触发验证、答对后进入收件箱的问题。综合判断招揽、支付和渠道信息，排除同一账号的重复写法。
+- 补充业务咨询、冒充举报、重复入口及验证后再次发送推广的回归测试。保留原有验证、申诉、限制期限和数据库结构。
+
 ## [1.0.0](https://github.com/Xjajwjjsjs/telegram-contact-bot/releases/tag/v1.0.0) · 2026-12-29
 
 首个带版本标签的稳定版。原有私聊收件箱和引用回复方式保持不变。

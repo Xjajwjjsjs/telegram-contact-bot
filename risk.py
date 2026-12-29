@@ -22,6 +22,7 @@ REASONS = {
     "support": "业务或售后语境", "reply": "已有双向交流", "report": "举报或核实信息",
     "checked": "近期已验证", "restricted": "限制期内", "manual": "管理员黑名单",
     "pending": "有待处理留言", "trusted": "管理员白名单", "edited": "待审原件已修改",
+    "settlement": "结算招揽与多个外部联系入口",
     "sequence": "跨账号重复拆发顺序", "destination": "重复引流入口", "channel": "频道或合作推广",
     "image_repeat": "重复海报", "routing": "待核对的外部入口",
 }
@@ -102,6 +103,12 @@ _DIRECT = ("加微信", "私聊", "私信我", "联系我", "联系商务", "加
            "点击领取", "点我领取", "领取福利", "扫描加入", "扫码领取", "关注频道", "立即加入")
 _CHANNEL = ("群组", "频道", "群主", "老板", "机器人", "关键词", "收录", "商务", "排名", "曝光", "海量", "索引",
             "推广", "入口", "广告", "资源", "技术", "频道主", "轮播", "导航", "提交")
+# Local to this rule so previously reviewed fingerprints stay valid.
+_SETTLEMENT_CHARS = str.maketrans("結匯換墊現銀幣數資穩虛戶還嗎誰談擔兌", "结汇换垫现银币数资稳虚户还吗谁谈担兑")
+_BILLING_QUERY = re.compile(r"还是|是否|找谁|联系谁|哪位|可信吗|是真的吗|[吗呢]$")
+_SETTLEMENT = ("回款", "返佣", "结算", "通道费率", "代收", "代付", "换汇", "垫付", "下发", "返点", "出款")
+_RAILS = ("usdt", "trc20", "erc20", "虚拟币", "稳定币", "数字货币", "承兑", "资金流水", "银行卡", "现金")
+_DISTRIBUTION = ("频道", "招代理", "招商", "商户", "洽谈", "业务合作", "代理商", "商务", "供货", "加盟")
 _TEMPLATE_LINK = re.compile(r"(?:[a-z0-9_./?%:@+=&-]{5,}|\d+)", re.I)
 
 
@@ -132,6 +139,7 @@ class Features:
     template: str
     image: str
     destination: str
+    distinct_handles: int
     body: str = field(repr=False)
     ocr: str = field(repr=False)
     links: int
@@ -218,8 +226,8 @@ def extract(msg, secret, scan=EMPTY_SCAN):
                          " ".join([folded, *targets, *image_links]))
     destination = digest(secret, "destination:", handles[0]) if handles else ""
     shape = scan.shape if scan.shape and 9 <= int(scan.shape, 16).bit_count() <= 55 else ""
-    return Features(exact, digest(secret, "pattern:", template), digest(secret, "shape:", shape), destination, body, ocr,
-                    nlinks, ncontacts, len(hidden), referral, decorated, bool(msg.get("forward_origin")),
+    return Features(exact, digest(secret, "pattern:", template), digest(secret, "shape:", shape), destination,
+                    len(set(handles)), body, ocr, nlinks, ncontacts, len(hidden), referral, decorated, bool(msg.get("forward_origin")),
                     bool(scan.codes), bool(photo or item or scan.status != "none"), len(body) <= 60, scan.status)
 
 
@@ -281,6 +289,15 @@ def evaluate(f, ctx=Context()):
     pitch = bool(topics or offer >= 3 or (invite and target))
     strong = bool(len(topics) >= 2 or (topics and (offer >= 3 or target >= 2 or f.referral))
                   or (offer >= 5 and target))
+    # Multiple addresses alone are common in support and abuse reports. A
+    # payout offer additionally needs a payment rail and a distribution pitch.
+    if f.distinct_handles >= 2 and target >= 2 and invite:
+        terms = ((together if split else value) + img).translate(_SETTLEMENT_CHARS)
+        query = _BUSINESS.search(value) and _BILLING_QUERY.search(value.translate(_SETTLEMENT_CHARS))
+        if (hits(terms, _SETTLEMENT) and hits(terms, _RAILS) and hits(terms, _DISTRIBUTION)
+                and not query and not _INTENT.search(value) and not _REPORT.search(value)):
+            add("settlement", 30)
+            strong = True
     for i, key in enumerate(sorted(topics)):
         add(key, (34 if key in ("gambling", "placement", "broadcast") else 29) if i == 0 else 14)
     if offer >= 2:

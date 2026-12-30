@@ -237,6 +237,25 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.data.active(A, self.now)["phase"], "hold")
         self.assertEqual(len(self.copies()), 3)
 
+    def test_case_deadline_bounds_challenge_and_late_answer(self):
+        self.message(AD)
+        self.now += 590
+        self.message("/appeal")
+        self.assertIn("10 秒", self.api.sent()[-1]["text"])
+        key, card = self.solution()
+        before = len(self.api.sent())
+        self.now += 10
+        self.tap(key, B, card)
+        self.tap(key, A, card + 1)
+        self.assertEqual(len(self.api.sent()), before)
+        self.tap(key, A, card)
+        self.tap(key, A, card)
+        self.assertEqual(len(self.api.sent()), before + 1)
+        self.assertIn("验证已结束", self.api.sent()[-1]["text"])
+        self.assertIsNone(self.data.active(A, self.now))
+        self.assertEqual(self.data.one("SELECT result FROM guard_challenges")[0], "expired")
+        self.assertFalse(self.copies())
+
     def test_expired_and_wrong_choice_cannot_be_reused(self):
         self.message(MEDIUM)
         good, card = self.solution()
@@ -426,6 +445,62 @@ class GuardTests(unittest.TestCase):
         self.tap(self.pick("g:allow:"), OWNER)
         self.assertEqual(self.data.pending(self.now), 0)
         self.assertEqual(len(self.copies()), 1)
+
+    def test_low_appeal_survives_original_expiry(self):
+        mid = self.message(MEDIUM)
+        deadline = self.data.active(A, self.now)["until_at"]
+        self.now = deadline - 10
+        self.message("/appeal")
+        self.solve()
+        self.restart()
+        self.now = deadline + 589
+        self.message(REASON)
+        self.assertEqual([m["message_id"] for m in self.copies()], [mid])
+        self.assertIn("申诉通过", self.api.sent()[-1]["text"])
+        self.assertEqual(self.data.case(1)["phase"], "auto")
+        self.assertEqual(self.data.case(1)["until_at"], self.now)
+        self.assertIsNone(self.data.active(A, self.now))
+        self.assertEqual(self.data.pending(self.now), 0)
+        self.assertFalse(self.data.one("SELECT 1 FROM guard_feedback"))
+        self.assertNotIn(REASON, "\n".join(self.db.db.iterdump()))
+
+    def test_late_manual_review_has_current_buttons(self):
+        mid = self.message(AD)
+        self.now += 590
+        self.message("/appeal")
+        self.solve()
+        self.now += 10
+        self.message(REASON)
+        self.assertFalse(self.copies())
+        self.assertIsNone(self.data.active(A, self.now))
+        self.assertEqual(self.data.pending(self.now), 1)
+        card = self.api.sent()[-1]
+        self.assertEqual(card["chat_id"], OWNER)
+        allow = self.pick("g:allow:", card)
+        deny = self.pick("g:deny:", card)
+        self.tap(allow, OWNER)
+        self.tap(allow, OWNER)
+        self.tap(deny, OWNER)
+        self.assertEqual([m["message_id"] for m in self.copies()], [mid])
+        self.assertEqual(self.data.pending(self.now), 0)
+        self.assertEqual(self.db.user(A)["state"], "open")
+
+    def test_late_unsafe_explanation_cannot_auto_release(self):
+        self.message(MEDIUM)
+        self.now += 890
+        self.message("/appeal")
+        self.solve()
+        self.now += 60
+        self.message("说明中还包含一个链接 https://example.org/example")
+        self.assertFalse(self.copies())
+        self.assertIsNone(self.data.active(A, self.now))
+        card = self.api.sent()[-1]
+        deny = self.pick("g:deny:", card)
+        self.message(OK)
+        self.tap(deny, OWNER)
+        self.assertEqual(self.db.user(A)["state"], "open")
+        self.assertEqual(len(self.copies()), 1)
+        self.assertEqual(self.data.case(1)["phase"], "closed")
 
     def test_late_explanation_never_forwarded_as_new_inquiry(self):
         self.message(AD)

@@ -4,7 +4,7 @@ import re
 import time
 
 from challenge import puzzle
-from guard_store import DAY, MAX_QUEUE, GuardStore
+from guard_store import CHALLENGE_TTL, DAY, MAX_QUEUE, GuardStore
 from interface import btn, date, label
 from risk import REASONS, VERIFY, evaluate, extract
 from telegram_api import TelegramError
@@ -88,7 +88,9 @@ class Guard:
         if purpose == "verify":
             rows.append([user_button(case, "appeal")])
         title = "申诉验证" if purpose == "appeal" else "留言暂未送出，请验证"
-        mid = self.ui.send(uid, f"<b>{title}</b>\n\n{challenge.question}\n\n2 分钟内有效，只能选择一次。",
+        remaining = min(CHALLENGE_TTL, case["until_at"] - now)
+        duration = f"{remaining} 秒" if remaining % 60 else f"{remaining // 60} 分钟"
+        mid = self.ui.send(uid, f"<b>{title}</b>\n\n{challenge.question}\n\n{duration}内有效，只能选择一次。",
                            rows, "privacy")
         self.data.bind(challenge.nonce, mid)
         self.data.db.execute("UPDATE guard_cases SET notice=? WHERE id=?", (now, case["id"]))
@@ -100,7 +102,7 @@ class Guard:
     def visitor_action(self, uid, action, mid):
         now = int(time.time())
         case = self.data.active(uid, now)
-        if not case:
+        if not case and not action.startswith("v:pick:"):
             if action.startswith(("v:appeal:", "v:verify:")):
                 self.ui.send(uid, "原记录已处理或到期。用 /status 查看进度，未送达的留言可以重新发送。")
             return
@@ -116,6 +118,9 @@ class Guard:
             return
         result, purpose = self.data.solve(uid, mid, answer[1], answer[2], now)
         if result == "invalid":
+            return
+        if not case:
+            self.ui.send(uid, "这次验证已结束，请用 /status 查看进度。")
             return
         if result != "pass":
             text = "答案不正确。" if result == "wrong" else "这次验证已过期。"
@@ -275,6 +280,11 @@ class Guard:
 
     def detail(self, case, explanation=None):
         cid, uid = case["id"], case["uid"]
+        # Sending the visitor's receipt can cross the original hold deadline.
+        # Use the same clock and refreshed revision for the label and buttons.
+        now = int(time.time())
+        self.data.active(uid, now)
+        case = self.data.case(cid)
         event = self.data.primary(cid)
         person = self.app.store.user(uid)
         queued, missing, unknown = self.data.one("""SELECT count(*) FILTER (WHERE delivery='queued'),
@@ -295,7 +305,7 @@ class Guard:
             buttons.append([btn("查看申诉说明", f"g:explain:{cid}", "write")])
         if event:
             buttons.append([btn("查看原件", f"g:items:{cid}:0", "progress")])
-        actionable = self.data.reviewable(case, int(time.time()))
+        actionable = self.data.reviewable(case, now)
         if actionable and case["phase"] != "denied":
             if not case["manual"]:
                 text += f"\n限制期限　{date(case['until_at'])}"
@@ -400,10 +410,10 @@ class Guard:
         case = self.data.case(number)
         if not case:
             return stale()
-        self.data.active(case["uid"], now)
-        case = self.data.case(number)
         if op == "view":
             return self.detail(case)
+        self.data.active(case["uid"], now)
+        case = self.data.case(number)
         if op == "items" and 0 <= version < MAX_QUEUE:
             return self.originals(case, version)
         if op == "explain" and case["appeal_mid"]:

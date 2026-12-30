@@ -331,6 +331,10 @@ class GuardStore:
             # Asking for a review must not turn a short hold into a week-long
             # penalty. Only an existing manual ban persists pending review.
             deadline = now + 7 * DAY if current["manual"] else current["until_at"]
+            if low:
+                # Keep the already valid explanation window until release() claims
+                # the originals in this update. Manual review keeps the old deadline.
+                deadline = max(deadline, current["explain_until"])
             self.db.execute("""UPDATE guard_cases SET phase='review',appeal_mid=?,appealed=?,
                                changed=?,until_at=?,explain_until=0,version=version+1 WHERE id=?""",
                             (mid, now, now, deadline, current["id"]))

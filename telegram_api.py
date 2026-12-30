@@ -1,7 +1,9 @@
 """Small synchronous Telegram client. No URLs, tokens or update payloads in logs."""
 import http.client
 import json
+import logging
 import re
+import socket
 import ssl
 import time
 
@@ -9,14 +11,15 @@ TOKEN = re.compile(r"[1-9][0-9]{4,15}:[a-zA-Z0-9_-]{30,64}")
 
 
 class TelegramError(Exception):
-    def __init__(self, code, retry_after=0):
+    def __init__(self, code, retry_after=0, *, unsent=False):
         super().__init__(code)
         self.code = code
         self.retry_after = retry_after
+        self.unsent = unsent
 
     @property
     def uncertain(self):
-        return self.code == 0 or self.code >= 500
+        return not self.unsent and (self.code == 0 or self.code >= 500)
 
 
 class Telegram:
@@ -26,21 +29,47 @@ class Telegram:
         self._token = token
         self._context = ssl.create_default_context()
 
+    def _delivery_connection(self, timeout):
+        """Only reconnect while the HTTP request has not started."""
+        for attempt, connect_timeout in enumerate((4, 10)):
+            conn = http.client.HTTPSConnection("api.telegram.org", timeout=connect_timeout,
+                                               context=self._context)
+            try:
+                conn.connect()
+                conn.sock.settimeout(timeout)
+                return conn
+            except (OSError, http.client.HTTPException) as exc:
+                conn.close()
+                transient = (isinstance(exc, (ConnectionError, TimeoutError, ssl.SSLEOFError))
+                             or isinstance(exc, socket.gaierror) and exc.errno == socket.EAI_AGAIN)
+                retry = attempt == 0 and transient
+                logging.warning("delivery connect failed (%s), %s", type(exc).__name__,
+                                "reconnecting" if retry else "not submitted")
+                if not retry:
+                    raise TelegramError(0, unsent=True) from None
+                time.sleep(0.2)
+
     def _request(self, method, args):
         # Do not follow redirects or use proxy settings inherited from the host.
         timeout = {"getUpdates": 42, "getFile": 3, "getMe": 7, "getWebhookInfo": 7}.get(method, 15)
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=timeout, context=self._context)
+        delivery = method in ("sendMessage", "copyMessage")
+        conn = (self._delivery_connection(timeout) if delivery else
+                http.client.HTTPSConnection("api.telegram.org", timeout=timeout, context=self._context))
+        phase = "request"
         try:
             conn.request("POST", f"/bot{self._token}/{method}",
                          json.dumps(args, ensure_ascii=False).encode(),
                          {"Content-Type": "application/json"})
+            phase = "response"
             response = conn.getresponse()
             body = json.loads(response.read())
             if not body["ok"]:
                 raise TelegramError(int(body.get("error_code", response.status)),
                                     int(body.get("parameters", {}).get("retry_after", 0)))
             return body["result"]
-        except (OSError, http.client.HTTPException, KeyError, ValueError, TypeError, AttributeError):
+        except (OSError, http.client.HTTPException, KeyError, ValueError, TypeError, AttributeError) as exc:
+            if delivery:
+                logging.warning("delivery %s failed (%s)", phase, type(exc).__name__)
             raise TelegramError(0) from None
         finally:
             conn.close()

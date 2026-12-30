@@ -1,6 +1,8 @@
 """File boundary and media tests using generated inputs and a fake Telegram connection."""
 import http.client
 import io
+import socket
+import ssl
 import subprocess
 import sys
 import unittest
@@ -12,6 +14,89 @@ from vision import MAX_BYTES, RUNTIME, Scan, candidate, inspect_media, scan_byte
 
 
 class RequestTest(unittest.TestCase):
+    @patch("telegram_api.time.sleep")
+    def test_reconnect_before_post_only(self, sleep):
+        api = Telegram(KEY)
+        for method in ("copyMessage", "sendMessage"):
+            for error in (ConnectionResetError(), TimeoutError(), ssl.SSLEOFError(),
+                          socket.gaierror(socket.EAI_AGAIN, "temporary")):
+                first, second = Mock(), Mock()
+                first.connect.side_effect = error
+                second.getresponse.return_value.read.return_value = b'{"ok":true,"result":{"message_id":12}}'
+                with self.subTest(method=method, error=type(error).__name__), \
+                        self.assertLogs(level="WARNING"), \
+                        patch.object(http.client, "HTTPSConnection", side_effect=[first, second]) as make:
+                    self.assertEqual(api.call(method, chat_id=42), {"message_id": 12})
+                    self.assertEqual([x.kwargs["timeout"] for x in make.call_args_list], [4, 10])
+                    first.request.assert_not_called()
+                    first.close.assert_called_once()
+                    second.connect.assert_called_once()
+                    second.sock.settimeout.assert_called_once_with(15)
+                    second.request.assert_called_once()
+                    self.assertEqual(second.request.call_args.args[0], "POST")
+                    second.close.assert_called_once()
+        self.assertEqual(sleep.call_count, 8)
+
+    @patch("telegram_api.time.sleep")
+    def test_connect_exhaustion_is_definitely_unsent(self, sleep):
+        api = Telegram(KEY)
+        first, second = Mock(), Mock()
+        first.connect.side_effect = ConnectionResetError("sensitive")
+        second.connect.side_effect = TimeoutError(KEY)
+        with self.assertLogs(level="WARNING") as log, \
+                patch.object(http.client, "HTTPSConnection", side_effect=[first, second]) as make:
+            with self.assertRaises(TelegramError) as failed:
+                api.call("copyMessage")
+        self.assertEqual(make.call_count, 2)
+        self.assertFalse(failed.exception.uncertain)
+        self.assertNotIn(KEY, str(log.output))
+        self.assertNotIn("sensitive", str(log.output))
+        for conn in (first, second):
+            conn.request.assert_not_called()
+            conn.close.assert_called_once()
+        sleep.assert_called_once_with(0.2)
+
+    @patch("telegram_api.time.sleep")
+    def test_no_retry_on_invalid_certificate_or_permanent_dns_error(self, sleep):
+        api = Telegram(KEY)
+        for error in (ssl.SSLCertVerificationError(), socket.gaierror(socket.EAI_NONAME, "unknown")):
+            with self.assertLogs(level="WARNING"), patch.object(http.client, "HTTPSConnection") as make:
+                make.return_value.connect.side_effect = error
+                with self.assertRaises(TelegramError) as failed:
+                    api.call("sendMessage")
+                self.assertFalse(failed.exception.uncertain)
+                make.assert_called_once()
+                make.return_value.request.assert_not_called()
+                make.return_value.close.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("telegram_api.time.sleep")
+    def test_interrupted_post_or_response_never_replayed(self, sleep):
+        api = Telegram(KEY)
+        for phase in ("request", "response", "read", "json"):
+            for method in ("sendMessage", "copyMessage"):
+                with self.subTest(method=method, phase=phase), self.assertLogs(level="WARNING") as log, \
+                        patch.object(http.client, "HTTPSConnection") as make:
+                    conn = make.return_value
+                    if phase == "request":
+                        conn.request.side_effect = BrokenPipeError(KEY)
+                    elif phase == "response":
+                        conn.getresponse.side_effect = http.client.RemoteDisconnected("sensitive")
+                    elif phase == "read":
+                        conn.getresponse.return_value.read.side_effect = TimeoutError()
+                    else:
+                        conn.getresponse.return_value.read.return_value = b"not json"
+                    with self.assertRaises(TelegramError) as failed:
+                        api.call(method, text="sensitive")
+                    self.assertTrue(failed.exception.uncertain)
+                    self.assertNotIn(KEY, str(log.output))
+                    self.assertNotIn("sensitive", str(log.output))
+                    self.assertIn("delivery " + ("request" if phase == "request" else "response"), str(log.output))
+                    make.assert_called_once()
+                    conn.request.assert_called_once()
+                    conn.close.assert_called_once()
+        sleep.assert_not_called()
+
     @patch("telegram_api.time.sleep")
     def test_startup_reads_recover_without_retrying_writes(self, sleep):
         api = Telegram(KEY)
